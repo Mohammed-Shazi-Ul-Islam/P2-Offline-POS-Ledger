@@ -1,0 +1,73 @@
+services:
+
+  # ── PostgreSQL 16 ─────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       posdb
+      POSTGRES_USER:     pos
+      POSTGRES_PASSWORD: pospassword
+    volumes:
+      # Schema is applied automatically on first container start.
+      - ./app/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pos -d posdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    # Expose to host only for local dev / debugging — remove in prod.
+    ports:
+      - "5432:5432"
+
+  # ── FastAPI replica 1 ─────────────────────────────────────────────────────
+  api-1:
+    build: .
+    restart: unless-stopped
+    hostname: api-1
+    environment:
+      REPLICA_ID:   api-1
+      DATABASE_URL: postgresql://pos:pospassword@db:5432/posdb
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ── FastAPI replica 2 ─────────────────────────────────────────────────────
+  api-2:
+    build: .
+    restart: unless-stopped
+    hostname: api-2
+    environment:
+      REPLICA_ID:   api-2
+      DATABASE_URL: postgresql://pos:pospassword@db:5432/posdb
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ── Nginx load balancer ───────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api-1
+      - api-2
+
+  # ── Day-close background worker ───────────────────────────────────────────
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker.day_close"]
+    environment:
+      DATABASE_URL: postgresql://pos:pospassword@db:5432/posdb
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

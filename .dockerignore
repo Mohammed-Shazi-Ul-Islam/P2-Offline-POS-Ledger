@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.hypothesis/
+.venv/
+venv/
+*.egg-info/
+.git/
+tests/
+harness/
+*.md
