@@ -14,13 +14,25 @@ Inside a single Postgres transaction it:
   5. For return/void events that reference a sale not yet in the log, calls
      _park_event() to hold them in parked_events.
 
+Late-event / closed-day routing (Task 3)
+=========================================
+Every financial delta is routed through ``_route_financial_delta()``:
+
+  - If (store_id, business_date) is OPEN → apply directly to store_daily_totals.
+  - If CLOSED → find the next open business date, insert a day_adjustments row,
+    and credit/debit only ``net_total_minor`` and ``adjustment_total_minor`` on
+    the next open day.  The closed day's totals and counts are NEVER mutated.
+
+This routing also applies when a parked return/void is resolved AFTER the
+original business day has been closed.
+
 Money invariant
 ===============
-All arithmetic is integer-only.  The ``net_total_minor`` column is updated
-with signed integer deltas:
+All arithmetic is integer-only.  net_total_minor is updated with signed deltas:
   - sale   → +amount_minor, sale_count  +1
   - return → -amount_minor, return_count+1
   - void   → -original_sale_amount, void_count+1
+  Late events only touch net_total_minor + adjustment_total_minor on next-open day.
 
 psycopg3 notes
 ==============
@@ -32,7 +44,7 @@ psycopg3 notes
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
@@ -107,6 +119,9 @@ async def _upsert_daily_totals(
 
     All arithmetic happens inside Postgres — no read-modify-write in Python,
     no TOCTOU race, no floating-point.
+
+    NOTE: Never call this directly for a potentially-closed day.
+          Use ``_route_financial_delta()`` instead.
     """
     await conn.execute(
         """
@@ -166,6 +181,169 @@ async def _park_event(
 
 
 # =============================================================================
+# Layer 1.5 — Closed-day routing  (Task 3)
+# =============================================================================
+
+async def _is_day_closed(
+    conn: AsyncConnection,
+    store_id: str,
+    business_date: date,
+) -> bool:
+    """
+    Return True if (store_id, business_date) has been closed.
+
+    A day with NO store_daily_totals row is implicitly open (False).
+    Only a row with is_closed = TRUE counts as closed.
+    """
+    cur = await conn.execute(
+        """
+        SELECT is_closed
+        FROM   store_daily_totals
+        WHERE  store_id = $1 AND business_date = $2
+        """,
+        (store_id, business_date),
+    )
+    row = await cur.fetchone()
+    return bool(row[0]) if row else False
+
+
+async def _find_next_open_date(
+    conn: AsyncConnection,
+    store_id: str,
+    after_date: date,
+) -> date:
+    """
+    Find the earliest open (is_closed=FALSE) business date after ``after_date``
+    for this store.
+
+    - If an open row already exists in store_daily_totals, return its date.
+      This correctly skips any intermediate closed days (e.g. Day1→Day2 also
+      closed→Day3 open).
+    - If no open row exists yet (all future dates implicit), return
+      after_date + 1 day.  Upserting into store_daily_totals for that date
+      will create the row implicitly open.
+    """
+    cur = await conn.execute(
+        """
+        SELECT business_date
+        FROM   store_daily_totals
+        WHERE  store_id      = $1
+          AND  business_date > $2
+          AND  is_closed     = FALSE
+        ORDER  BY business_date ASC
+        LIMIT  1
+        """,
+        (store_id, after_date),
+    )
+    row = await cur.fetchone()
+    return row[0] if row else after_date + timedelta(days=1)
+
+
+async def _book_adjustment(
+    conn:          AsyncConnection,
+    event_id:      str,
+    store_id:      str,
+    *,
+    original_date: date,
+    booked_date:   date,
+    amount_minor:  int,
+) -> None:
+    """
+    Record a late-event financial delta as a day_adjustment and credit it
+    to the next open business day's totals.
+
+    Both ``net_total_minor`` and ``adjustment_total_minor`` on the booked day
+    are updated so reports can distinguish organic revenue from late adjustments.
+
+    ON CONFLICT DO NOTHING on event_id makes this idempotent: if the same
+    event is replayed after a crash mid-transaction, the second attempt is
+    a no-op.
+    """
+    # 1. Record the adjustment lineage.
+    await conn.execute(
+        """
+        INSERT INTO day_adjustments
+            (event_id, store_id, original_business_date,
+             booked_business_date, amount_minor)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (event_id) DO NOTHING
+        """,
+        (event_id, store_id, original_date, booked_date, amount_minor),
+    )
+
+    # 2. Apply to the next-open day's read model.
+    #    Does NOT touch sale_count / return_count / void_count — those reflect
+    #    events that were directly applied, not late adjustments.
+    await conn.execute(
+        """
+        INSERT INTO store_daily_totals
+            (store_id, business_date,
+             net_total_minor, adjustment_total_minor)
+        VALUES ($1, $2, $3, $3)
+        ON CONFLICT (store_id, business_date) DO UPDATE
+            SET net_total_minor        = store_daily_totals.net_total_minor
+                                         + EXCLUDED.net_total_minor,
+                adjustment_total_minor = store_daily_totals.adjustment_total_minor
+                                         + EXCLUDED.adjustment_total_minor,
+                updated_at             = NOW()
+        """,
+        (store_id, booked_date, amount_minor),
+    )
+
+    logger.info(
+        "_book_adjustment: event=%s store=%s %s→%s amount=%d",
+        event_id, store_id, original_date, booked_date, amount_minor,
+    )
+
+
+async def _route_financial_delta(
+    conn:          AsyncConnection,
+    event_id:      str,
+    store_id:      str,
+    business_date: date,
+    *,
+    net_delta:     int,
+    sale_delta:    int = 0,
+    return_delta:  int = 0,
+    void_delta:    int = 0,
+) -> None:
+    """
+    Route a financial delta to the correct business day.
+
+    Decision tree:
+      (store_id, business_date) is OPEN?
+        YES → _upsert_daily_totals with all count deltas (direct apply)
+        NO  → find next open date → _book_adjustment (late-event adjustment)
+
+    This is the ONLY function allowed to call _upsert_daily_totals or
+    _book_adjustment.  Every handler uses _route_financial_delta so the
+    closed-day invariant is enforced in one place.
+    """
+    closed = await _is_day_closed(conn, store_id, business_date)
+
+    if not closed:
+        await _upsert_daily_totals(
+            conn, store_id, business_date,
+            net_delta=net_delta,
+            sale_delta=sale_delta,
+            return_delta=return_delta,
+            void_delta=void_delta,
+        )
+    else:
+        next_date = await _find_next_open_date(conn, store_id, business_date)
+        logger.info(
+            "_route_financial_delta: %s/%s CLOSED → booking to %s (delta=%d)",
+            store_id, business_date, next_date, net_delta,
+        )
+        await _book_adjustment(
+            conn, event_id, store_id,
+            original_date=business_date,
+            booked_date=next_date,
+            amount_minor=net_delta,
+        )
+
+
+# =============================================================================
 # Layer 2 — Existence check
 # =============================================================================
 
@@ -200,11 +378,15 @@ async def _fetch_sale(
 
 async def _apply_sale(conn: AsyncConnection, event: SaleEvent) -> None:
     """
-    Apply a sale to the read model, then immediately resolve any parked
-    returns/voids that were waiting for this sale to arrive.
+    Apply a sale to the read model (routing through _route_financial_delta),
+    then immediately resolve any parked returns/voids waiting for this sale.
+
+    If the sale's business_date is already closed (terminal sent an old date),
+    the amount lands in the next open day as an adjustment.
     """
-    await _upsert_daily_totals(
+    await _route_financial_delta(
         conn,
+        event.event_id,
         event.store_id,
         event.business_date,
         net_delta=event.payload.amount_minor,
@@ -228,6 +410,9 @@ async def _handle_return(
     """
     Apply a return or park it if the parent sale hasn't arrived yet.
 
+    If the return's business_date is closed, the delta is booked as a
+    day_adjustment on the next open date.
+
     Returns "applied" | "parked".
     """
     parent_id = event.payload.parent_sale_id
@@ -237,8 +422,9 @@ async def _handle_return(
         logger.debug("Parked return %s — parent sale %s not found", event.event_id, parent_id)
         return "parked"
 
-    await _upsert_daily_totals(
+    await _route_financial_delta(
         conn,
+        event.event_id,
         event.store_id,
         event.business_date,
         net_delta=-event.payload.amount_minor,
@@ -253,10 +439,12 @@ async def _handle_void(
     """
     Apply a void or park it if the parent sale hasn't arrived yet.
 
-    Returns "applied" | "parked".
-
     The void nets out the FULL original sale amount — the VoidPayload carries
     no amount field; we look it up from the events table.
+
+    If the void's business_date is closed, the delta is booked as an adjustment.
+
+    Returns "applied" | "parked".
     """
     parent_id = event.payload.parent_sale_id
     exists, sale_amount = await _fetch_sale(conn, parent_id)
@@ -265,8 +453,9 @@ async def _handle_void(
         logger.debug("Parked void %s — parent sale %s not found", event.event_id, parent_id)
         return "parked"
 
-    await _upsert_daily_totals(
+    await _route_financial_delta(
         conn,
+        event.event_id,
         event.store_id,
         event.business_date,
         net_delta=-sale_amount,   # negate the entire original sale amount
@@ -305,7 +494,7 @@ async def _handle_loyalty(
 async def _resolve_parked(
     conn: AsyncConnection,
     *,
-    parent_sale_id: str,
+    parent_sale_id:    str,
     sale_amount_minor: int,
 ) -> int:
     """
@@ -314,9 +503,11 @@ async def _resolve_parked(
 
     Called inside the same transaction that just applied the parent sale, so:
      - The advisory lock is already held for this store.
-     - FOR UPDATE on parked_events rows prevents double-resolution if somehow
-       two transactions raced (belt-and-suspenders; the advisory lock makes
-       this impossible).
+     - FOR UPDATE on parked_events rows is belt-and-suspenders.
+
+    Each parked event is routed through _route_financial_delta — so if the
+    parked event's own business_date has since been closed, its delta lands
+    as a day_adjustment on the next open date.
 
     Returns:
         The number of parked events resolved.
@@ -335,21 +526,22 @@ async def _resolve_parked(
         return 0
 
     resolved_ids: list[str] = []
-    for event_id, event_type, store_id, business_date, payload in rows:
+    for pk_event_id, event_type, store_id, business_date, payload in rows:
         if event_type == "return":
-            # Payload stored as JSONB — psycopg3 decodes to Python dict.
             returned_amount: int = int(payload["amount_minor"])
-            await _upsert_daily_totals(
+            await _route_financial_delta(
                 conn,
+                pk_event_id,
                 store_id,
                 business_date,
                 net_delta=-returned_amount,
                 return_delta=1,
             )
         elif event_type == "void":
-            # Void zeroes out the full original sale — amount known now.
-            await _upsert_daily_totals(
+            # Void zeroes out the full original sale amount (now known).
+            await _route_financial_delta(
                 conn,
+                pk_event_id,
                 store_id,
                 business_date,
                 net_delta=-sale_amount_minor,
@@ -358,12 +550,12 @@ async def _resolve_parked(
         else:
             logger.warning(
                 "Unexpected event_type '%s' in parked_events row %s — skipping",
-                event_type, event_id,
+                event_type, pk_event_id,
             )
             continue
 
-        resolved_ids.append(event_id)
-        logger.debug("Resolved parked %s %s", event_type, event_id)
+        resolved_ids.append(pk_event_id)
+        logger.debug("Resolved parked %s %s", event_type, pk_event_id)
 
     if resolved_ids:
         await conn.execute(
@@ -393,6 +585,12 @@ async def ingest_batch(events: list[AnyEvent]) -> BatchResponse:
     If event_id already exists in the events table, _insert_event() returns
     None.  We skip ALL side-effects for that event (read-model, parked_events)
     so the response is identical to the first delivery.
+
+    Closed-day routing
+    ------------------
+    Every financial delta goes through _route_financial_delta(), which checks
+    is_closed and either applies directly or books a day_adjustment — all
+    inside this single transaction.
 
     Transaction scope
     -----------------
@@ -428,7 +626,7 @@ async def ingest_batch(events: list[AnyEvent]) -> BatchResponse:
                     )
                     continue
 
-                # ── 2b. Apply to read models ──────────────────────────────
+                # ── 2b. Apply to read models (via closed-day router) ──────
                 match event.event_type:
                     case "sale":
                         await _apply_sale(conn, event)  # type: ignore[arg-type]
@@ -447,8 +645,6 @@ async def ingest_batch(events: list[AnyEvent]) -> BatchResponse:
                         status = await _handle_loyalty(conn, event)  # type: ignore[arg-type]
 
                     case _:
-                        # Should never reach here — Pydantic discriminated union
-                        # would have rejected an unknown event_type at parse time.
                         logger.error("Unknown event_type '%s' slipped through", event.event_type)
                         status = "applied"
 

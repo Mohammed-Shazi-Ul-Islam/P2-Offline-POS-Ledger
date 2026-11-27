@@ -64,7 +64,10 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "app.worker.day_close"]
     environment:
-      DATABASE_URL: postgresql://pos:pospassword@db:5432/posdb
+      DATABASE_URL:            postgresql://pos:pospassword@db:5432/posdb
+      # How often the worker polls for overdue business days (seconds).
+      # 60 s means a store's day closes within 1 min of passing 02:00 UTC.
+      DAY_CLOSE_POLL_INTERVAL: "60"
     depends_on:
       db:
         condition: service_healthy

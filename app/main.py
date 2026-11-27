@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 
 from app.db.connection import init_pool, close_pool, get_pool
 from app.routers import events as events_router
+from app.routers import admin  as admin_router
 
 
 # ---------------------------------------------------------------------------
@@ -35,12 +36,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="POS Ledger API",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
 # Domain routers
 app.include_router(events_router.router)
+app.include_router(admin_router.router)
 
 
 # ---------------------------------------------------------------------------
