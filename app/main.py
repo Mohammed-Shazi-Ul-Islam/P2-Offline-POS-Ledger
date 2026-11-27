@@ -1,8 +1,9 @@
 """
 app/main.py — FastAPI application entry point.
 
-Responsibilities at this stage:
+Responsibilities:
  - Manage connection-pool lifecycle via FastAPI lifespan.
+ - Register domain routers.
  - Expose GET /health for load-balancer probes and round-robin verification.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.db.connection import init_pool, close_pool, get_pool
+from app.routers import events as events_router
 
 
 # ---------------------------------------------------------------------------
@@ -33,9 +35,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="POS Ledger API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
+
+# Domain routers
+app.include_router(events_router.router)
 
 
 # ---------------------------------------------------------------------------

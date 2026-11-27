@@ -1,10 +1,21 @@
 """
 tests/conftest.py — Shared pytest fixtures.
 
-At this stage the fixtures are minimal scaffolding.  Later tasks will add:
- - An async test database connection (pointing at a test-specific schema).
- - Per-test transaction rollback for isolation.
- - FastAPI TestClient / AsyncClient with the full app.
+Design note — lazy app import
+------------------------------
+``app.main`` imports ``psycopg_pool`` (psycopg v3).  Pure unit / Hypothesis
+tests (Pydantic model validation, arithmetic properties) must NOT require a
+live Postgres or the psycopg3 package.  Therefore the FastAPI ``app`` object
+is imported lazily, inside the fixture function, so it is only evaluated when
+an integration test actually requests the ``client`` fixture.
+
+Running tests
+-------------
+Pure tests (no DB, no psycopg3 required):
+    pytest -m "not integration"
+
+Integration tests (requires docker-compose up):
+    pytest -m integration
 """
 from __future__ import annotations
 
@@ -12,23 +23,24 @@ import os
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
 
-# Point tests at a local Postgres if running outside Docker.
-# Override via env var: TEST_DATABASE_URL=... pytest
+# Point tests at a local Postgres when running outside Docker.
+# Override via env var: DATABASE_URL=... pytest
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql://pos:pospassword@localhost:5432/posdb",
 )
 
-from app.main import app  # noqa: E402  (import after env is set)
-
 
 # ---------------------------------------------------------------------------
-# Async HTTP client wired directly to the ASGI app (no network hop needed).
+# Async HTTP client — lazy import so pure tests never load psycopg_pool.
 # ---------------------------------------------------------------------------
 @pytest_asyncio.fixture
 async def client():
+    # These imports happen only when an integration test requests this fixture.
+    from httpx import AsyncClient, ASGITransport  # noqa: PLC0415
+    from app.main import app                       # noqa: PLC0415
+
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:

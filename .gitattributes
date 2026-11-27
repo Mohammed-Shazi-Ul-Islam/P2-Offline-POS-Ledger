@@ -1,0 +1,7 @@
+# Normalize line endings: LF in repo, platform-native on checkout.
+* text=auto eol=lf
+
+# Binaries — no line-ending conversion.
+*.png binary
+*.jpg binary
+*.ico binary

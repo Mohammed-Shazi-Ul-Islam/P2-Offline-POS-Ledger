@@ -1,0 +1,63 @@
+# =============================================================================
+# P2 — Offline POS Ledger  .gitignore
+# =============================================================================
+
+# ── Python bytecode & caches ─────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# ── Hypothesis example database ──────────────────────────────────────────────
+# Hypothesis writes a local DB of previously-found counterexamples so it can
+# reproduce failures fast.  It is machine-specific, can be thousands of files,
+# and is NOT needed for the submission — reviewers run `pytest` fresh.
+# If you DO want to persist across CI runs, cache .hypothesis/ in your CI
+# pipeline (e.g. GitHub Actions cache) rather than committing it.
+.hypothesis/
+
+# ── Pytest cache ─────────────────────────────────────────────────────────────
+.pytest_cache/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Distribution / packaging ──────────────────────────────────────────────────
+*.egg-info/
+dist/
+build/
+*.egg
+MANIFEST
+
+# ── Environment variable files (secrets) ─────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Docker volumes (Postgres data persisted locally) ─────────────────────────
+# These are managed by Docker, not part of the codebase.
+postgres_data/
+
+# ── Editor / IDE ──────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Coverage reports ──────────────────────────────────────────────────────────
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+
+# ── mypy / type checker caches ───────────────────────────────────────────────
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
