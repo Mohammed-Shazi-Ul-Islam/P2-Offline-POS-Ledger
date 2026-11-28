@@ -468,11 +468,51 @@ async def _handle_giftcard_redeem(
     conn: AsyncConnection, event: GiftCardRedeemEvent
 ) -> str:
     """
-    Placeholder — event is logged in the events table.
-    Full gift-card balance deduction and allowance reconciliation lands in
-    Task 4 (gift-card protection).
+    Handle a giftcard_redeem event arriving via POST /events/batch.
+
+    Two paths, distinguished by payload.allowance_id:
+
+    1. allowance_id is None → online redemption already processed by
+       POST /gift-cards/{id}/redeem-online; the event is already in the log.
+       The ingest pipeline treats it as a no-op here (the event insertion at
+       the top of ingest_batch is what matters for the audit trail).
+
+    2. allowance_id is set → OFFLINE sync path.
+       The terminal collected a redemption while disconnected, using an escrow
+       allowance pre-granted by the server.  We now:
+         a. Lock the gift_cards row (FOR UPDATE).
+         b. Verify the allowance is ACTIVE.
+         c. Deduct amount_minor from balance.
+         d. If balance goes negative: set is_flagged=TRUE, record overspend.
+         e. Mark allowance SETTLED.
     """
-    # TODO (Task 4): SELECT … FOR UPDATE on gift_cards, deduct balance.
+    from app.services.gift_card import (
+        settle_offline_redemption,
+        AllowanceNotFoundError,
+        CardNotFoundError,
+    )
+
+    allowance_id = event.payload.allowance_id
+    if allowance_id is None:
+        # Online path — deduction was done synchronously in redeem_online().
+        # The event is already in the log; nothing more to do here.
+        return "applied"
+
+    # Offline sync path.
+    try:
+        await settle_offline_redemption(
+            conn,
+            card_id=event.payload.card_id,
+            allowance_id=allowance_id,
+            amount_minor=event.payload.amount_minor,
+        )
+    except (CardNotFoundError, AllowanceNotFoundError) as exc:
+        # Log but don't fail the whole batch — the event is already persisted.
+        logger.error(
+            "_handle_giftcard_redeem: offline sync failed for event %s — %s",
+            event.event_id, exc,
+        )
+
     return "applied"
 
 

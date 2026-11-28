@@ -54,9 +54,17 @@ class VoidPayload(BaseModel):
 
 
 class GiftCardRedeemPayload(BaseModel):
-    """Redemption of a gift card — amount debited from the card's balance."""
-    card_id: str = Field(..., min_length=1)
+    """
+    Redemption of a gift card — amount debited from the card's balance.
+
+    ``allowance_id`` distinguishes the two redemption paths:
+      - None   → online redemption (SELECT … FOR UPDATE, zero overspend)
+      - set    → offline sync (settle the named allowance, allow flagged overspend)
+    """
+    card_id:      str = Field(..., min_length=1)
     amount_minor: StrictInt
+    # Present only for offline-sync events arriving in /events/batch.
+    allowance_id: str | None = None
 
     @field_validator("amount_minor")
     @classmethod
