@@ -179,7 +179,8 @@ class EventResult(BaseModel):
     # applied  → written to events table and all read models updated
     # duplicate → event_id already seen; no-op (idempotent)
     # parked   → orphan return/void: logged but held until parent sale arrives
-    status: Literal["applied", "duplicate", "parked"]
+    # blocked_negative_balance → event logged but blocked by loyalty policy
+    status: Literal["applied", "duplicate", "parked", "blocked_negative_balance"]
     seq:    int | None = None      # BIGSERIAL seq assigned by Postgres
 
 

@@ -36,7 +36,7 @@ All arithmetic is integer-only.  net_total_minor is updated with signed deltas:
 
 psycopg3 notes
 ==============
-- Placeholders are $1, $2, … (server-side, safe from injection).
+- Placeholders are %s, %s, … (server-side, safe from injection).
 - conn.execute() returns a cursor; await cursor.fetchone() / .fetchall().
 - Jsonb() wraps Python dicts for JSONB columns.
 - async with conn.transaction(): commits on success, rolls back on exception.
@@ -82,7 +82,7 @@ async def _insert_event(conn: AsyncConnection, event: AnyEvent) -> int | None:
         INSERT INTO events
             (event_id, store_id, terminal_id, event_type,
              business_date, occurred_at, payload)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (event_id) DO NOTHING
         RETURNING seq
         """,
@@ -128,7 +128,7 @@ async def _upsert_daily_totals(
         INSERT INTO store_daily_totals
             (store_id, business_date,
              net_total_minor, sale_count, return_count, void_count)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        VALUES (%s, %s, %s, %s, %s, %s)
         ON CONFLICT (store_id, business_date) DO UPDATE
             SET net_total_minor = store_daily_totals.net_total_minor
                                   + EXCLUDED.net_total_minor,
@@ -164,7 +164,7 @@ async def _park_event(
         INSERT INTO parked_events
             (event_id, store_id, terminal_id, event_type,
              business_date, occurred_at, payload, parent_sale_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (event_id) DO NOTHING
         """,
         (
@@ -199,7 +199,7 @@ async def _is_day_closed(
         """
         SELECT is_closed
         FROM   store_daily_totals
-        WHERE  store_id = $1 AND business_date = $2
+        WHERE  store_id = %s AND business_date = %s
         """,
         (store_id, business_date),
     )
@@ -216,27 +216,25 @@ async def _find_next_open_date(
     Find the earliest open (is_closed=FALSE) business date after ``after_date``
     for this store.
 
-    - If an open row already exists in store_daily_totals, return its date.
-      This correctly skips any intermediate closed days (e.g. Day1→Day2 also
-      closed→Day3 open).
-    - If no open row exists yet (all future dates implicit), return
-      after_date + 1 day.  Upserting into store_daily_totals for that date
-      will create the row implicitly open.
+    Dates without a totals row are implicitly open, so skip only dates that
+    already have an explicit closed row.
     """
     cur = await conn.execute(
         """
         SELECT business_date
         FROM   store_daily_totals
-        WHERE  store_id      = $1
-          AND  business_date > $2
-          AND  is_closed     = FALSE
+        WHERE  store_id      = %s
+          AND  business_date > %s
+          AND  is_closed     = TRUE
         ORDER  BY business_date ASC
-        LIMIT  1
         """,
         (store_id, after_date),
     )
-    row = await cur.fetchone()
-    return row[0] if row else after_date + timedelta(days=1)
+    closed_dates = {row[0] for row in await cur.fetchall()}
+    next_date = after_date + timedelta(days=1)
+    while next_date in closed_dates:
+        next_date += timedelta(days=1)
+    return next_date
 
 
 async def _book_adjustment(
@@ -265,7 +263,7 @@ async def _book_adjustment(
         INSERT INTO day_adjustments
             (event_id, store_id, original_business_date,
              booked_business_date, amount_minor)
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (event_id) DO NOTHING
         """,
         (event_id, store_id, original_date, booked_date, amount_minor),
@@ -279,7 +277,7 @@ async def _book_adjustment(
         INSERT INTO store_daily_totals
             (store_id, business_date,
              net_total_minor, adjustment_total_minor)
-        VALUES ($1, $2, $3, $3)
+        VALUES (%s, %s, %s, %s)
         ON CONFLICT (store_id, business_date) DO UPDATE
             SET net_total_minor        = store_daily_totals.net_total_minor
                                          + EXCLUDED.net_total_minor,
@@ -287,7 +285,7 @@ async def _book_adjustment(
                                          + EXCLUDED.adjustment_total_minor,
                 updated_at             = NOW()
         """,
-        (store_id, booked_date, amount_minor),
+        (store_id, booked_date, amount_minor, amount_minor),
     )
 
     logger.info(
@@ -348,25 +346,28 @@ async def _route_financial_delta(
 # =============================================================================
 
 async def _fetch_sale(
-    conn: AsyncConnection, sale_event_id: str
+    conn: AsyncConnection, sale_event_id: str, current_event_seq: int
 ) -> tuple[bool, int]:
     """
-    Look up a sale by event_id.
+    Look up a sale that was already present when the current event arrived.
 
     Returns:
         (True, amount_minor) if found, (False, 0) otherwise.
 
     The cast ``(payload->>'amount_minor')::BIGINT`` extracts the integer from
     the JSONB column without touching Python — stays in-database arithmetic.
+    The sequence bound is required during rebuild, when later events already
+    exist in the event table but must not resolve an earlier orphan.
     """
     cur = await conn.execute(
         """
         SELECT (payload->>'amount_minor')::BIGINT
         FROM   events
-        WHERE  event_id   = $1
+        WHERE  event_id   = %s
           AND  event_type = 'sale'
+          AND  seq        < %s
         """,
-        (sale_event_id,),
+        (sale_event_id, current_event_seq),
     )
     row = await cur.fetchone()
     return (True, int(row[0])) if row else (False, 0)
@@ -405,7 +406,7 @@ async def _apply_sale(conn: AsyncConnection, event: SaleEvent) -> None:
 
 
 async def _handle_return(
-    conn: AsyncConnection, event: ReturnEvent
+    conn: AsyncConnection, event: ReturnEvent, current_event_seq: int
 ) -> str:
     """
     Apply a return or park it if the parent sale hasn't arrived yet.
@@ -416,7 +417,7 @@ async def _handle_return(
     Returns "applied" | "parked".
     """
     parent_id = event.payload.parent_sale_id
-    exists, _ = await _fetch_sale(conn, parent_id)
+    exists, _ = await _fetch_sale(conn, parent_id, current_event_seq)
     if not exists:
         await _park_event(conn, event, parent_id)
         logger.debug("Parked return %s — parent sale %s not found", event.event_id, parent_id)
@@ -434,7 +435,7 @@ async def _handle_return(
 
 
 async def _handle_void(
-    conn: AsyncConnection, event: VoidEvent
+    conn: AsyncConnection, event: VoidEvent, current_event_seq: int
 ) -> str:
     """
     Apply a void or park it if the parent sale hasn't arrived yet.
@@ -447,7 +448,7 @@ async def _handle_void(
     Returns "applied" | "parked".
     """
     parent_id = event.payload.parent_sale_id
-    exists, sale_amount = await _fetch_sale(conn, parent_id)
+    exists, sale_amount = await _fetch_sale(conn, parent_id, current_event_seq)
     if not exists:
         await _park_event(conn, event, parent_id)
         logger.debug("Parked void %s — parent sale %s not found", event.event_id, parent_id)
@@ -595,7 +596,7 @@ async def _resolve_parked(
         """
         SELECT event_id, event_type, store_id, business_date, payload
         FROM   parked_events
-        WHERE  parent_sale_id = $1
+        WHERE  parent_sale_id = %s
         FOR UPDATE
         """,
         (parent_sale_id,),
@@ -638,7 +639,7 @@ async def _resolve_parked(
 
     if resolved_ids:
         await conn.execute(
-            "DELETE FROM parked_events WHERE event_id = ANY($1::text[])",
+            "DELETE FROM parked_events WHERE event_id = ANY(%s::text[])",
             (resolved_ids,),
         )
 
@@ -686,7 +687,7 @@ async def ingest_batch(events: list[AnyEvent]) -> BatchResponse:
             # ── 1. Advisory locks — serialise per-store writes ────────────
             for sid in store_ids:
                 await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
                     (sid,),
                 )
             logger.debug("Advisory locks acquired for stores: %s", store_ids)
@@ -712,10 +713,10 @@ async def ingest_batch(events: list[AnyEvent]) -> BatchResponse:
                         status = "applied"
 
                     case "return":
-                        status = await _handle_return(conn, event)  # type: ignore[arg-type]
+                        status = await _handle_return(conn, event, seq)  # type: ignore[arg-type]
 
                     case "void":
-                        status = await _handle_void(conn, event)  # type: ignore[arg-type]
+                        status = await _handle_void(conn, event, seq)  # type: ignore[arg-type]
 
                     case "giftcard_redeem":
                         status = await _handle_giftcard_redeem(conn, event)  # type: ignore[arg-type]

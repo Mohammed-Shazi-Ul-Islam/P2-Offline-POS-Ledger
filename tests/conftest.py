@@ -19,10 +19,15 @@ Integration tests (requires docker-compose up):
 """
 from __future__ import annotations
 
+import asyncio
 import os
+import sys
 
 import pytest
 import pytest_asyncio
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 # Point tests at a local Postgres when running outside Docker.
 # Override via env var: DATABASE_URL=... pytest
@@ -41,7 +46,8 @@ async def client():
     from httpx import AsyncClient, ASGITransport  # noqa: PLC0415
     from app.main import app                       # noqa: PLC0415
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            yield ac

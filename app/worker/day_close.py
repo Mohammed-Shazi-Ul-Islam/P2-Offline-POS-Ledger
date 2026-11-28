@@ -6,17 +6,11 @@ How it works
 The worker polls every DAY_CLOSE_POLL_INTERVAL seconds (default: 60).
 On each tick it:
 
-  1. Computes the ``cutoff_date`` — the business date that should be closed
-     right now based on UTC wall-clock time:
-       - If current UTC hour >= 2: cutoff = yesterday
-       - If current UTC hour  < 2: cutoff = day before yesterday
-     (A business day "belongs" to the calendar date it opened on and closes
-      at 02:00 the following morning.)
+  1. Waits until 02:00 UTC has passed.
+  2. Closes only yesterday's open business-day rows. Older dates can still be
+     closed manually through the admin endpoint.
 
-  2. Queries store_daily_totals for all stores that have an open
-     (is_closed = FALSE) row on or before ``cutoff_date``.
-
-  3. For each such (store_id, business_date) pair, calls close_day() under
+  3. For each matching (store_id, business_date) pair, calls close_day() under
      the per-store advisory lock.
 
 Timezone note
@@ -52,36 +46,39 @@ POLL_INTERVAL_SECONDS: int = int(os.getenv("DAY_CLOSE_POLL_INTERVAL", "60"))
 
 async def _run_tick(now: datetime) -> None:
     """
-    Single worker tick: find all open store-days at or before cutoff_date
-    and close them.
+    Close open store-days for yesterday, only after 02:00 UTC.
     """
+    if now.hour < 2:
+        logger.debug("day_close_worker: before 02:00 UTC; skipping scheduled close.")
+        return
+
     cutoff = _cutoff_date(now)
     pool   = get_pool()
 
-    # Find every (store_id, business_date) that is open and overdue.
+    # Scheduled closing targets yesterday only; historical dates are manual.
     async with pool.connection() as conn:
         cur = await conn.execute(
             """
             SELECT store_id, business_date
             FROM   store_daily_totals
-            WHERE  business_date <= $1
+            WHERE  business_date = %s
               AND  is_closed      = FALSE
-            ORDER  BY business_date ASC, store_id ASC
+            ORDER  BY store_id ASC
             """,
             (cutoff,),
         )
-        overdue = await cur.fetchall()   # list of (store_id, business_date)
+        store_days = await cur.fetchall()
 
-    if not overdue:
-        logger.debug("day_close_worker: no overdue days at cutoff %s.", cutoff)
+    if not store_days:
+        logger.debug("day_close_worker: no open store-days for %s.", cutoff)
         return
 
     logger.info(
-        "day_close_worker: %d overdue store-day(s) at cutoff %s — closing now.",
-        len(overdue), cutoff,
+        "day_close_worker: %d store-day(s) for %s — closing now.",
+        len(store_days), cutoff,
     )
 
-    for store_id, business_date in overdue:
+    for store_id, business_date in store_days:
         try:
             result = await close_day(store_id, business_date)
             if result.already_closed:

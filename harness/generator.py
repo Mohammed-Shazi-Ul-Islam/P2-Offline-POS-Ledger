@@ -33,6 +33,7 @@ import hashlib
 import json
 import random
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -262,11 +263,13 @@ def generate(
     send_events: list[dict] = list(raw_events)
 
     # Inject orphans BEFORE their parent sale in send_events.
-    orphan_map: dict[str, dict] = {pid: ret for pid, ret in orphan_queue}
+    orphan_map: defaultdict[str, list[dict]] = defaultdict(list)
+    for pid, ret in orphan_queue:
+        orphan_map[pid].append(ret)
     result_with_orphans: list[dict] = []
     for ev in send_events:
         if ev["event_id"] in orphan_map:
-            result_with_orphans.append(orphan_map.pop(ev["event_id"]))
+            result_with_orphans.extend(orphan_map.pop(ev["event_id"]))
         result_with_orphans.append(ev)
     send_events = result_with_orphans
 

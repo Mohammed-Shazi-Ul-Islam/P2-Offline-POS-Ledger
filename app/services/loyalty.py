@@ -96,7 +96,7 @@ async def _has_active_negative_flag(conn, account_id: str) -> bool:
         """
         SELECT 1
         FROM   loyalty_flags
-        WHERE  account_id = $1
+        WHERE  account_id = %s
           AND  flag_type  = 'NEGATIVE_BALANCE'
           AND  is_active  = TRUE
         LIMIT  1
@@ -114,7 +114,7 @@ async def _set_negative_flag(conn, account_id: str) -> None:
     await conn.execute(
         """
         INSERT INTO loyalty_flags (account_id, flag_type, is_active)
-        VALUES ($1, 'NEGATIVE_BALANCE', TRUE)
+        VALUES (%s, 'NEGATIVE_BALANCE', TRUE)
         """,
         (account_id,),
     )
@@ -128,7 +128,7 @@ async def _resolve_negative_flag(conn, account_id: str) -> None:
         UPDATE loyalty_flags
            SET is_active   = FALSE,
                resolved_at = NOW()
-         WHERE account_id  = $1
+         WHERE account_id  = %s
            AND flag_type   = 'NEGATIVE_BALANCE'
            AND is_active   = TRUE
         """,
@@ -152,7 +152,7 @@ async def _upsert_account(
     cur = await conn.execute(
         """
         INSERT INTO loyalty_accounts (account_id, store_id, balance_points)
-        VALUES ($1, $2, $3)
+        VALUES (%s, %s, %s)
         ON CONFLICT (account_id) DO UPDATE
             SET balance_points = loyalty_accounts.balance_points + EXCLUDED.balance_points,
                 updated_at     = NOW()
@@ -162,6 +162,17 @@ async def _upsert_account(
     )
     row = await cur.fetchone()
     return int(row[0])
+
+
+async def _ensure_account(conn, account_id: str, store_id: str) -> None:
+    await conn.execute(
+        """
+        INSERT INTO loyalty_accounts (account_id, store_id)
+        VALUES (%s, %s)
+        ON CONFLICT (account_id) DO NOTHING
+        """,
+        (account_id, store_id),
+    )
 
 
 async def _insert_point_event(
@@ -177,7 +188,7 @@ async def _insert_point_event(
     cur = await conn.execute(
         """
         INSERT INTO loyalty_point_events (event_id, account_id, delta_points)
-        VALUES ($1, $2, $3)
+        VALUES (%s, %s, %s)
         ON CONFLICT (event_id) DO NOTHING
         RETURNING id
         """,
@@ -204,11 +215,12 @@ async def apply_loyalty_earn(
     Idempotent: if event_id is already in loyalty_point_events, the INSERT
     hits ON CONFLICT DO NOTHING and we return early without double-crediting.
     """
+    await _ensure_account(conn, account_id, store_id)
     inserted = await _insert_point_event(conn, event_id, account_id, +points)
     if not inserted:
         # Duplicate — read current balance without changing anything.
         cur = await conn.execute(
-            "SELECT balance_points FROM loyalty_accounts WHERE account_id = $1",
+            "SELECT balance_points FROM loyalty_accounts WHERE account_id = %s",
             (account_id,),
         )
         row = await cur.fetchone()
@@ -258,17 +270,18 @@ async def apply_loyalty_burn(
         if blocked:
             # Read balance for the error message.
             cur = await conn.execute(
-                "SELECT balance_points FROM loyalty_accounts WHERE account_id = $1",
+                "SELECT balance_points FROM loyalty_accounts WHERE account_id = %s",
                 (account_id,),
             )
             row = await cur.fetchone()
             bal = int(row[0]) if row else 0
             raise BurnBlockedError(account_id=account_id, balance=bal)
 
+    await _ensure_account(conn, account_id, store_id)
     inserted = await _insert_point_event(conn, event_id, account_id, -points)
     if not inserted:
         cur = await conn.execute(
-            "SELECT balance_points FROM loyalty_accounts WHERE account_id = $1",
+            "SELECT balance_points FROM loyalty_accounts WHERE account_id = %s",
             (account_id,),
         )
         row = await cur.fetchone()
@@ -316,7 +329,7 @@ async def get_loyalty_account(account_id: str) -> LoyaltyAccountState:
             """
             SELECT store_id, balance_points
             FROM   loyalty_accounts
-            WHERE  account_id = $1
+            WHERE  account_id = %s
             """,
             (account_id,),
         )
@@ -331,7 +344,7 @@ async def get_loyalty_account(account_id: str) -> LoyaltyAccountState:
             """
             SELECT flag_type
             FROM   loyalty_flags
-            WHERE  account_id = $1
+            WHERE  account_id = %s
               AND  is_active  = TRUE
             """,
             (account_id,),

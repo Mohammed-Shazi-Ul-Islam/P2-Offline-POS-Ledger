@@ -1,256 +1,124 @@
 # P2 — Offline-First POS Ledger
 
-A multi-replica FastAPI service with PostgreSQL 16 that reliably ingests POS events from offline terminals, enforces financial integrity, and supports full read-model rebuild from an append-only event log.
+Multi-replica FastAPI + PostgreSQL service that accepts batched POS events from offline terminals, enforces financial integrity under concurrency, and can drop and rebuild its entire read model from an append-only event log with a matching SHA-256 hash.
 
 ---
 
-## Quick Start
+## Quickstart
 
 ```bash
 docker compose up --build
 ```
 
-The stack starts:
-
-| Service | Port | Description |
-|---|---|---|
-| nginx | **8080** | Load-balancer (round-robin over api-1 and api-2) |
-| api-1 | 8001 | FastAPI replica 1 |
-| api-2 | 8002 | FastAPI replica 2 |
-| postgres | 5432 | PostgreSQL 16 |
-| worker | — | Day-close loop (closes business days at 02:00) |
+Starts Postgres, two FastAPI replicas (api-1 on :8001, api-2 on :8002), nginx round-robin on **:8080**, and the day-close worker. Schema is applied automatically on first boot.
 
 ```bash
 curl http://localhost:8080/health
 # {"status":"ok","version":"0.5.0"}
 ```
 
+### Run pure unit tests (no Docker needed)
+
+```bash
+pip install -r requirements.txt
+pytest tests/ -m "not integration" -v
+# 88 passed
+```
+
+### Run integration tests (stack must be up)
+
+```bash
+pytest tests/ -m integration -v
+```
+
+### Run the load harness
+
+```bash
+# Quick smoke (10 stores, 2000 events, ~30s)
+python -m harness.run_load --stores 10 --events 2000
+
+# Full-scale (300 stores, 100K events, 12% dups, 3% orphan returns)
+python -m harness.run_load --stores 300 --events 100000
+```
+
+The harness is completely standalone — no imports from `app/`. It hits `http://localhost:8080` and prints a PASS/FAIL table covering ingest correctness, gift card escrow invariants, and rebuild hash consistency.
+
 ---
 
-## API Reference
+## API Endpoints
 
-### Events
+### Ingest
 
-#### Ingest a batch of events
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/events/batch` | Ingest a batch of events (sale, return, void, giftcard_redeem, loyalty_earn, loyalty_burn) |
+
 ```bash
 curl -X POST http://localhost:8080/events/batch \
   -H "Content-Type: application/json" \
   -d '{
-    "events": [
-      {
-        "event_id": "sale-001",
-        "store_id": "store-A",
-        "terminal_id": "term-01",
-        "event_type": "sale",
-        "business_date": "2025-11-20",
-        "occurred_at": "2025-11-20T10:00:00Z",
-        "payload": {"amount_minor": 2500}
-      },
-      {
-        "event_id": "return-001",
-        "store_id": "store-A",
-        "terminal_id": "term-01",
-        "event_type": "return",
-        "business_date": "2025-11-20",
-        "occurred_at": "2025-11-20T10:05:00Z",
-        "payload": {"amount_minor": 500, "parent_sale_id": "sale-001"}
-      }
-    ]
+    "events": [{
+      "event_id": "sale-001", "store_id": "store-A", "terminal_id": "t-01",
+      "event_type": "sale", "business_date": "2025-11-20",
+      "occurred_at": "2025-11-20T10:00:00Z",
+      "payload": {"amount_minor": 2500}
+    }]
   }'
-# {"results":[{"event_id":"sale-001","status":"applied","seq":1},
-#             {"event_id":"return-001","status":"applied","seq":2}],
-#  "applied":2,"duplicate":0,"parked":0}
+# {"results":[{"event_id":"sale-001","status":"applied","seq":1}],"applied":1,"duplicate":0,"parked":0}
 ```
 
-**Event types:** `sale`, `return`, `void`, `giftcard_redeem`, `loyalty_earn`, `loyalty_burn`
-
-**Per-event status:**
-- `applied` — processed and written to read models
-- `duplicate` — `event_id` already exists; no-op (idempotent)
-- `parked` — orphan return/void held until parent sale arrives
-
-> **All money values are integers (minor units / cents). Floats are rejected with 422.**
-
----
+Statuses: `applied` / `duplicate` (idempotent no-op) / `parked` (orphan waiting for parent sale).  
+**All `amount_minor` and `points` fields are integers. Floats are rejected with 422.**
 
 ### Gift Cards
 
-#### Create a gift card
-```bash
-curl -X POST http://localhost:8080/giftcards \
-  -H "Content-Type: application/json" \
-  -d '{"card_id": "gc-001", "balance_minor": 3000, "overspend_limit_minor": 500}'
-```
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/gift-cards` | Create card with `card_id`, `balance_minor`, `overspend_limit_minor` |
+| `POST` | `/gift-cards/{card_id}/allowances` | Grant offline allowance to a terminal before disconnection |
+| `POST` | `/gift-cards/{card_id}/redeem-online` | Online redemption with `event_id` idempotency |
+| `GET` | `/gift-cards/{card_id}` | Balance, active allowances, overspend flag |
 
-#### Grant an offline allowance (before terminal disconnects)
-```bash
-curl -X POST http://localhost:8080/giftcards/gc-001/allowances \
-  -H "Content-Type: application/json" \
-  -d '{"allowance_id": "allow-001", "terminal_id": "term-01", "store_id": "store-A", "amount_minor": 1000}'
-# 409 if A + x > B + L (invariant violation)
-```
-
-#### Redeem online
-```bash
-curl -X POST http://localhost:8080/giftcards/gc-001/redeem-online \
-  -H "Content-Type: application/json" \
-  -d '{"event_id": "gc-redeem-001", "amount_minor": 2000}'
-# 409 if y > B − max(0, A − L)
-```
-
-#### Get balance + active allowances
-```bash
-curl http://localhost:8080/giftcards/gc-001
-# {"card_id":"gc-001","balance_minor":1000,"active_allowances":[],"is_flagged":false,"overspend_minor":0}
-```
-
----
+Grant returns 409 if `A + x > B + L`. Redeem returns 409 if `y > B − max(0, A − L)`. See DESIGN.md for the math.
 
 ### Loyalty
 
-#### Get loyalty balance
-```bash
-curl http://localhost:8080/loyalty/account-123
-# {"account_id":"account-123","balance_points":150,"has_negative_flag":false}
-```
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/loyalty/{account_id}` | Balance and negative-flag status |
 
-Earn / burn events are submitted via `POST /events/batch` with `event_type: "loyalty_earn"` or `"loyalty_burn"`.
-
----
+Earn/burn events go through `POST /events/batch`.
 
 ### Admin
 
-#### Close a business day manually
-```bash
-curl -X POST http://localhost:8080/stores/store-A/close-day \
-  -H "Content-Type: application/json" \
-  -d '{"business_date": "2025-11-20"}'
-# {"store_id":"store-A","business_date":"2025-11-20","already_closed":false,...}
-```
-
-#### Get read-model SHA-256 hash
-```bash
-curl http://localhost:8080/admin/totals-hash
-# {"hash":"a3f2..."}
-```
-
-#### Rebuild read models from event log
-```bash
-curl -X POST http://localhost:8080/admin/rebuild
-# {"before_hash":"a3f2...","after_hash":"a3f2...","match":true,"events_replayed":10234}
-```
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/stores/{store_id}/close-day` | Manually close a business day (body: `{"business_date": "2025-11-20"}`) |
+| `GET` | `/admin/totals-hash` | SHA-256 of `store_daily_totals` ordered by `(store_id, business_date)` |
+| `POST` | `/admin/rebuild` | Truncate read models → replay all events → return `{hash_before, hash_after, hashes_match, events_replayed}` |
 
 ---
 
-## Running Tests
+## Known Limits
 
-### Pure unit tests (no Docker required)
+**Rebuild time is O(events).** `POST /admin/rebuild` replays the entire `events` table. At a few hundred thousand events it's fast (seconds). Past ~5M events it starts to hurt. No periodic snapshots are implemented — see "What I'd do next."
 
-```bash
-# Install test dependencies (once)
-pip install -r requirements.txt
+**Single Postgres instance.** All writes serialise through one node. Advisory locks make multi-replica correctness easy, but throughput is bounded by what one Postgres instance can handle. For the scale in the harness (100K events, 300 stores) it's fine. At 10× that, table partitioning and connection pooling (PgBouncer) become necessary.
 
-pytest tests/ -m "not integration" -v
-# 88 passed in ~28s
-```
+**Day-close worker is a simple asyncio loop.** It polls every 60 seconds and closes any store-days past the 02:00 cutoff. It doesn't retry on partial failure beyond the next poll cycle. A proper cron scheduler or pg_cron would be more reliable in production.
 
-### Integration tests (requires running stack)
-
-```bash
-docker compose up --build -d
-pytest tests/ -m integration -v
-```
-
-### Full test suite
-
-```bash
-pytest tests/ -v
-```
+**Gift card offline window is bounded by pre-granted allowances.** A terminal that goes offline without a pre-granted allowance cannot process gift card redemptions. This is intentional (see DESIGN.md) but it means allowance management has to be part of the operational workflow before each potential outage.
 
 ---
 
-## Load Harness
+## What I'd Do Next With Another Week
 
-The `harness/` directory contains standalone scripts for large-scale load and invariant testing. They hit `http://localhost:8080` directly and **do not import from `app/`**.
+**Periodic event log snapshots.** Checkpoint the read model state at a known `seq` and store it. Rebuild then replays only from the snapshot forward — O(events since last snapshot) instead of O(total events). Necessary for any deployment expecting more than a few million events.
 
-```bash
-# Start the stack first
-docker compose up --build -d
+**Partition `events` by `business_date`.** PostgreSQL declarative range partitioning. Keeps per-day index sizes small, makes old-data archival easy (`DETACH PARTITION`), and speeds up date-ranged queries significantly. The schema is already structured to support this without breaking changes.
 
-# Quick smoke test (10 stores, 2000 events)
-python harness/run_load.py --stores 10 --events 2000
+**Prometheus metrics.** Expose a `/metrics` endpoint: ingest throughput (events/s, batches/s), duplicate rate, parked event queue depth, day-close latency, rebuild duration. Without metrics it's impossible to know when the system is degrading before customers notice.
 
-# Full-scale test (300 stores, 100K events, ~5-10 min)
-python harness/run_load.py --stores 300 --events 100000
+**PgBouncer in front of Postgres.** Each Uvicorn worker opens its own psycopg connection pool. Under high concurrency that blows past Postgres's `max_connections`. PgBouncer in transaction mode multiplexes cleanly and is a 10-line addition to `docker-compose.yml`.
 
-# Generate events only (inspect the dataset)
-python harness/generator.py --stores 5 --events 500
-```
-
-The harness reports a PASS/FAIL table covering:
-
-- Ingest throughput & duplicate handling
-- Gift card escrow invariant (concurrent redemptions)
-- Rebuild hash consistency (`before == after`)
-- Store total invariant sweep (net total = sum of non-duplicate sales − returns − voids)
-
----
-
-## Project Structure
-
-```
-.
-├── app/
-│   ├── db/
-│   │   ├── schema.sql          # PostgreSQL schema (idempotent CREATE IF NOT EXISTS)
-│   │   └── connection.py       # psycopg3 connection pool
-│   ├── models/
-│   │   └── events.py           # Pydantic models with StrictInt money fields
-│   ├── routers/
-│   │   ├── events.py           # POST /events/batch
-│   │   ├── gift_cards.py       # Gift card endpoints
-│   │   ├── loyalty.py          # GET /loyalty/{account_id}
-│   │   └── admin.py            # Day-close, rebuild, totals-hash
-│   ├── services/
-│   │   ├── ingest.py           # Core batch ingest pipeline
-│   │   ├── day_close.py        # Business day close service
-│   │   ├── gift_card.py        # Gift card domain logic
-│   │   ├── loyalty.py          # Loyalty earn/burn with CRDT convergence
-│   │   └── rebuild.py          # Read-model rebuild service
-│   ├── worker/
-│   │   └── day_close.py        # Automated 02:00 day-close loop
-│   └── main.py                 # FastAPI app factory
-├── harness/
-│   ├── oracle.py               # In-memory reference implementation
-│   ├── generator.py            # 100K event generator with duplicates & orphans
-│   └── run_load.py             # Concurrent load + invariant checker
-├── tests/
-│   ├── conftest.py
-│   ├── test_ingest.py          # Money validation, discriminated union, Hypothesis
-│   ├── test_day_close.py       # Cutoff date, CloseDayResult
-│   ├── test_gift_card.py       # Invariant math, domain exceptions
-│   ├── test_loyalty.py         # Convergence math, hash determinism
-│   └── test_property.py        # Oracle unit + Hypothesis property tests
-├── Dockerfile
-├── docker-compose.yml
-├── nginx.conf
-├── requirements.txt
-├── pytest.ini
-├── DESIGN.md                   # Architecture & design decisions
-└── .gitignore
-```
-
----
-
-## Design Highlights
-
-| Concern | Solution |
-|---|---|
-| Offline duplicates | `event_id UNIQUE` + `ON CONFLICT DO NOTHING` |
-| Multi-replica races | `pg_advisory_xact_lock(hashtext(store_id))` per store |
-| Late events on closed days | `_route_financial_delta()` → `day_adjustments` on next open date |
-| Gift card overspend | Escrow invariant: `A + x ≤ B + L`; online cap: `B − max(0, A − L)` |
-| Loyalty order-independence | Sum of unique signed deltas (CRDT) |
-| Auditability | Append-only `events` table; full rebuild verifiable via SHA-256 |
-
-See [DESIGN.md](./DESIGN.md) for the full architecture document.
+**Formal gift card allowance expiry.** Right now allowances stay `ACTIVE` indefinitely. In practice a terminal that's been offline for 30 days should have its allowances expired and balance restored. Needs a background job and a policy decision on what "expired" means for the customer.

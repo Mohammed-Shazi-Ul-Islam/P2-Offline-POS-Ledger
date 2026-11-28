@@ -110,7 +110,7 @@ async def _sum_active_allowances(conn, card_id: str) -> int:
         """
         SELECT COALESCE(SUM(amount_minor), 0)
         FROM   gift_card_allowances
-        WHERE  card_id = $1
+        WHERE  card_id = %s
           AND  status  = 'ACTIVE'
         """,
         (card_id,),
@@ -141,7 +141,7 @@ async def create_gift_card(
                 """
                 INSERT INTO gift_cards
                     (card_id, balance_minor, overspend_limit_minor)
-                VALUES ($1, $2, $3)
+                VALUES (%s, %s, %s)
                 ON CONFLICT (card_id) DO NOTHING
                 RETURNING card_id, balance_minor, overspend_limit_minor,
                           is_flagged, overspend_minor
@@ -193,7 +193,7 @@ async def grant_allowance(
                 """
                 SELECT balance_minor, overspend_limit_minor
                 FROM   gift_cards
-                WHERE  card_id = $1
+                WHERE  card_id = %s
                 FOR UPDATE
                 """,
                 (card_id,),
@@ -222,7 +222,7 @@ async def grant_allowance(
                 """
                 INSERT INTO gift_card_allowances
                     (allowance_id, card_id, terminal_id, store_id, amount_minor, status)
-                VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
+                VALUES (%s, %s, %s, %s, %s, 'ACTIVE')
                 """,
                 (allowance_id, card_id, terminal_id, store_id, amount_minor),
             )
@@ -278,7 +278,7 @@ async def redeem_online(
                 """
                 SELECT balance_minor, overspend_limit_minor
                 FROM   gift_cards
-                WHERE  card_id = $1
+                WHERE  card_id = %s
                 FOR UPDATE
                 """,
                 (card_id,),
@@ -307,9 +307,9 @@ async def redeem_online(
             await conn.execute(
                 """
                 UPDATE gift_cards
-                   SET balance_minor = $1,
+                   SET balance_minor = %s,
                        updated_at    = NOW()
-                 WHERE card_id       = $2
+                 WHERE card_id       = %s
                 """,
                 (new_balance, card_id),
             )
@@ -321,7 +321,7 @@ async def redeem_online(
                 INSERT INTO events
                     (event_id, store_id, terminal_id, event_type,
                      business_date, occurred_at, payload)
-                VALUES ($1, $2, $3, 'giftcard_redeem', $4, $5, $6)
+                VALUES (%s, %s, %s, 'giftcard_redeem', %s, %s, %s)
                 ON CONFLICT (event_id) DO NOTHING
                 RETURNING seq
                 """,
@@ -383,7 +383,7 @@ async def settle_offline_redemption(
         """
         SELECT balance_minor, overspend_limit_minor, is_flagged, overspend_minor
         FROM   gift_cards
-        WHERE  card_id = $1
+        WHERE  card_id = %s
         FOR UPDATE
         """,
         (card_id,),
@@ -402,8 +402,8 @@ async def settle_offline_redemption(
         """
         SELECT allowance_id, amount_minor
         FROM   gift_card_allowances
-        WHERE  allowance_id = $1
-          AND  card_id      = $2
+        WHERE  allowance_id = %s
+          AND  card_id      = %s
           AND  status       = 'ACTIVE'
         FOR UPDATE
         """,
@@ -426,11 +426,11 @@ async def settle_offline_redemption(
     await conn.execute(
         """
         UPDATE gift_cards
-           SET balance_minor  = $1,
-               is_flagged     = $2,
-               overspend_minor = $3,
+           SET balance_minor  = %s,
+               is_flagged     = %s,
+               overspend_minor = %s,
                updated_at     = NOW()
-         WHERE card_id = $4
+         WHERE card_id = %s
         """,
         (new_balance, new_flagged, new_overspend, card_id),
     )
@@ -441,7 +441,7 @@ async def settle_offline_redemption(
         UPDATE gift_card_allowances
            SET status     = 'SETTLED',
                updated_at = NOW()
-         WHERE allowance_id = $1
+         WHERE allowance_id = %s
         """,
         (allowance_id,),
     )
@@ -476,7 +476,7 @@ async def get_card(card_id: str) -> GiftCardState:
             """
             SELECT balance_minor, overspend_limit_minor, is_flagged, overspend_minor
             FROM   gift_cards
-            WHERE  card_id = $1
+            WHERE  card_id = %s
             """,
             (card_id,),
         )
@@ -494,7 +494,7 @@ async def get_card(card_id: str) -> GiftCardState:
             """
             SELECT allowance_id, terminal_id, store_id, amount_minor, status, created_at
             FROM   gift_card_allowances
-            WHERE  card_id = $1
+            WHERE  card_id = %s
               AND  status  = 'ACTIVE'
             ORDER  BY created_at ASC
             """,

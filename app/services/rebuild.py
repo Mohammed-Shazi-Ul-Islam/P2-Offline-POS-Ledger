@@ -214,7 +214,7 @@ async def rebuild_read_models() -> RebuildResult:
                                 amount_minor=int(payload["amount_minor"]),
                             ),
                         )
-                        await _handle_return(conn, ev)
+                        await _handle_return(conn, ev, seq)
 
                     case "void":
                         ev = VoidEvent(
@@ -228,7 +228,7 @@ async def rebuild_read_models() -> RebuildResult:
                                 parent_sale_id=payload["parent_sale_id"],
                             ),
                         )
-                        await _handle_void(conn, ev)
+                        await _handle_void(conn, ev, seq)
 
                     case "giftcard_redeem":
                         ev = GiftCardRedeemEvent(

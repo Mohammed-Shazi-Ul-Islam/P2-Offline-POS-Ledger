@@ -102,7 +102,7 @@ async def close_day(
             # Advisory lock — same hash as the ingest pipeline uses, so a
             # concurrent ingest batch for this store will block until we commit.
             await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
                 (store_id,),
             )
             return await _do_close(conn, store_id, business_date)
@@ -145,7 +145,7 @@ async def _do_close(
         INSERT INTO events
             (event_id, store_id, terminal_id, event_type,
              business_date, occurred_at, payload)
-        VALUES ($1, $2, NULL, 'day_close', $3, $4, $5)
+        VALUES (%s, %s, NULL, 'day_close', %s, %s, %s)
         ON CONFLICT (event_id) DO NOTHING
         RETURNING seq
         """,
@@ -180,7 +180,7 @@ async def _do_close(
         """
         INSERT INTO store_daily_totals
             (store_id, business_date, is_closed, closed_at)
-        VALUES ($1, $2, TRUE, $3)
+        VALUES (%s, %s, TRUE, %s)
         ON CONFLICT (store_id, business_date) DO UPDATE
             SET is_closed  = TRUE,
                 closed_at  = EXCLUDED.closed_at,
@@ -228,7 +228,7 @@ async def _mark_day_closed(
         """
         INSERT INTO store_daily_totals
             (store_id, business_date, is_closed, closed_at)
-        VALUES ($1, $2, TRUE, $3)
+        VALUES (%s, %s, TRUE, %s)
         ON CONFLICT (store_id, business_date) DO UPDATE
             SET is_closed  = TRUE,
                 closed_at  = EXCLUDED.closed_at,

@@ -1,359 +1,120 @@
-# Design Document — Offline-First POS Ledger
+# DESIGN.md — Offline-First POS Ledger
 
-## Table of Contents
+## The Hard Core & Key Assumptions
 
-1. [System Overview](#1-system-overview)
-2. [Architecture](#2-architecture)
-3. [Database Schema Rationale](#3-database-schema-rationale)
-4. [Concurrency Model](#4-concurrency-model)
-5. [Idempotency & At-Least-Once Delivery](#5-idempotency--at-least-once-delivery)
-6. [Orphan Event Parking & Resolution](#6-orphan-event-parking--resolution)
-7. [Business Day Close & Late-Event Routing](#7-business-day-close--late-event-routing)
-8. [Gift Card Protection — Offline Escrow](#8-gift-card-protection--offline-escrow)
-9. [Convergent Loyalty (CRDT)](#9-convergent-loyalty-crdt)
-10. [Deterministic Read-Model Rebuild](#10-deterministic-read-model-rebuild)
-11. [Testing Strategy](#11-testing-strategy)
-12. [Operational Notes](#12-operational-notes)
+P2 is not a CRUD API with a twist. The actual challenge is: **events arrive late, out of order, and duplicated, but the financial totals still have to be exactly right.**
+
+Three assumptions shaped every decision:
+
+1. **Terminals are unreliable.** A terminal may buffer events for hours during an outage, then dump them all at once. The server cannot assume arrival order = occurrence order.
+2. **Financial correctness beats availability.** I'd rather return a 409 and reject a sketchy gift card redemption than allow a double-spend. A POS system's ledger is audited — silent data corruption is worse than a failed transaction.
+3. **One Postgres node is fine for 24 hours.** Advisory locks, `ON CONFLICT`, and row-level locks are more than enough to handle multiple replicas writing to the same store. Kafka and distributed consensus would have eaten the entire build window.
+
+The design is essentially deterministic event sourcing: an append-only log drives every read model, and the read models can be dropped and rebuilt to the same `SHA-256` hash. That property is what makes the system trustworthy.
 
 ---
 
-## 1. System Overview
+## Component Diagram
 
-A multi-replica FastAPI service backed by a single PostgreSQL 16 database.  
-POS terminals operate fully offline, buffering events locally, then batch-uploading when connectivity returns.
+```
+  Terminals / Harness
+        |
+        | POST /events/batch  (at-least-once delivery)
+        v
+   [ nginx :8080 ]   <-- round-robin load balancer
+    /           \
+[api-1]       [api-2]        [day-close worker]
+FastAPI        FastAPI        asyncio loop
+Uvicorn        Uvicorn        checks every 60s
+    \               \          /
+     \_______________\________/
+              |
+        [ PostgreSQL 16 ]
+           events (append-only)
+           store_daily_totals
+           day_adjustments
+           parked_events
+           gift_cards + gift_card_allowances
+           loyalty_accounts + loyalty_point_events
+```
 
-**Key invariants the system must uphold:**
+All writes go through a single Postgres instance. Replicas don't talk to each other — Postgres is the coordination point.
 
-| Invariant | Mechanism |
+---
+
+## Data Model
+
+**`events`** — the source of truth. Append-only; never updated or deleted. `event_id TEXT UNIQUE` deduplicates at-least-once delivery at the DB level. `seq BIGSERIAL` gives a stable replay order. Everything else is derived from this table.
+
+**`parked_events`** — a temporary holding queue. When a `return` or `void` arrives before its parent `sale`, it goes here. The moment the parent sale arrives (same transaction), the resolver applies all parked children and deletes the rows. Rebuild truncates this table and re-parks as needed.
+
+**`store_daily_totals`** — the main read model. One row per `(store_id, business_date)`. Updated atomically inside the same transaction as the event append using `INSERT … ON CONFLICT DO UPDATE SET col = col + delta`. No Python read-modify-write; arithmetic stays in Postgres.
+
+**`day_adjustments`** — late-event ledger. If a financial event arrives for a business date that's already closed, the delta goes here (linked to its `event_id`) and is credited to the next open date. The closed day's row is never touched again.
+
+**`gift_card_allowances`** — offline escrow. Before a terminal goes offline, the server pre-grants it a spending allowance. The grant is validated against the invariant at grant time; the terminal can then spend up to that amount without connectivity.
+
+All monetary amounts — across every table and every Pydantic model — are stored as integer minor units (`BIGINT` in Postgres, `StrictInt` in Python). Floats are rejected at the API boundary to prevent rounding drift accumulating across millions of events.
+
+---
+
+## Consistency Model & Concurrency
+
+**Why `UNIQUE(event_id)` + single-transaction batches beat distributed locks:**  
+Every batch lands in one Postgres transaction. `INSERT … ON CONFLICT DO NOTHING RETURNING seq` tells us in one round-trip whether the event is new. If `seq` is null → duplicate → skip all side effects. No separate dedup table, no two-phase check-then-insert, no distributed coordination. The database uniqueness constraint is the lock. Postgres MVCC means concurrent readers hitting `/stores/{id}/totals` at 50 RPS never see a half-applied batch — they read the last fully-committed snapshot.
+
+**Why `pg_advisory_xact_lock(hashtext(store_id))`:**  
+Two replicas can receive a `sale` and its `return` simultaneously for the same store. Without coordination, one could try to apply the return before the sale row exists, park it, and then the other applies the sale — now no one resolves the parked return. The advisory lock serialises all writes for a given store. It's transaction-scoped (auto-released on commit/rollback), and both replicas acquire locks in sorted `store_id` order to prevent deadlock. No global lock, no cross-store contention.
+
+**Why recording `day_close` in the event log makes rebuilds deterministic:**  
+During rebuild, the system replays `events ORDER BY seq ASC`. If `day_close` events weren't in the log, the rebuild wouldn't know which days were closed at what point in the sequence, so late-event routing would produce wrong results. Because `day_close` is a first-class event, the rebuild function hits `_mark_day_closed()` at exactly the right sequence position, and the final `SHA-256` matches pre-rebuild every time.
+
+---
+
+## Gift Card Overspend Math
+
+Variables: `B` = current balance, `L` = overspend limit, `A` = sum of active allowances.
+
+**Grant invariant:** `A + new_allowance ≤ B + L`  
+**Online cap:** `effective_online_balance = B − max(0, A − L)`
+
+Concrete example: card has `B = $30`, `L = $5`, one active allowance `A = $20`.
+- Online cap = `$30 − max(0, $20 − $5)` = `$30 − $15` = **$15 online**.
+- Granting another allowance of `$16`: `$20 + $16 = $36 > $35` → **409 Conflict**.
+- Worst case: the customer spends the full `$15` online AND the offline terminal spends its full `$20` allowance. On sync, balance drops to `-$5` — overspend is exactly `$5`, which never exceeds `L`.
+
+**The trade-off I'm explicitly accepting:** a card only works offline at a terminal that holds a pre-granted allowance. If a customer walks into a different store that doesn't hold an allowance for their card, offline redemption fails. Online spend is also capped while allowances are outstanding — the card "looks" like it has less money until the terminal re-syncs. That's the right call: the alternative is allowing uncapped offline spend, which means uncapped financial exposure.
+
+---
+
+## Loyalty Convergence & Negative-Balance Policy
+
+Balance = `SUM(delta_points)` over `loyalty_point_events` for the account. Each earn/burn produces one row with a signed delta; `event_id UNIQUE` deduplicates replays. Because addition is commutative, any arrival order converges to the same number.
+
+Negative-balance policy: an offline burn can push balance below zero (the event is accepted to preserve convergence). A `NEGATIVE_BALANCE` flag is set, and all further **online** burns are blocked until earns bring the balance back to `≥ 0`. Offline burns are still accepted — blocking them would break convergence.
+
+---
+
+## Failure Modes & Handling
+
+| Failure | What happens |
 |---|---|
-| No duplicate financial effects | `events.event_id` UNIQUE + `ON CONFLICT DO NOTHING` |
-| No race conditions per store | `pg_advisory_xact_lock(hashtext(store_id))` |
-| No money ever stored as float | `StrictInt` Pydantic type, Postgres `BIGINT` |
-| Closed business days never mutated | `_route_financial_delta()` checks `is_closed` before every write |
-| Gift card never overspent online | `SELECT … FOR UPDATE` + escrow math enforced server-side |
-| Loyalty balance convergent (order-independent) | Sum of unique signed deltas in `loyalty_point_events` |
-| Read model always rebuildable | Truncate + replay `events` by `seq ASC` → same SHA-256 |
+| Duplicate batch from terminal | `ON CONFLICT DO NOTHING` on `event_id`. All side-effects skipped. Returns `200 OK` with each event marked `"duplicate"` and the aggregate `duplicate` count — not a replay of the original response. Zero state change. |
+| Replica crashes mid-batch | Postgres rolls back the transaction. The terminal retries; the second attempt is fully idempotent. |
+| Late event after day close | `_route_financial_delta()` checks `is_closed`. Delta goes to `day_adjustments` on the next open date. Closed day untouched. |
+| Offline double-spend on gift card | `SELECT … FOR UPDATE` on `gift_cards` row. First terminal to sync deducts. Second sees balance too low → flagged as overspend. `is_flagged = TRUE`, overspend amount recorded. |
+| Two replicas racing to close the same day | `day_close` event_id is deterministic (`day_close:{store_id}:{date}`). Second replica's `INSERT` hits `ON CONFLICT DO NOTHING` → returns `already_closed=True`, zero writes. |
 
 ---
 
-## 2. Architecture
+## What Was Deliberately Left Out
 
-```
-┌──────────────┐     ┌──────────────┐
-│  api-1       │     │  api-2       │   (N replicas behind nginx)
-│  FastAPI     │     │  FastAPI     │
-│  Uvicorn     │     │  Uvicorn     │
-└──────┬───────┘     └──────┬───────┘
-       │  psycopg v3 async  │
-       └──────────┬──────────┘
-                  │
-         ┌────────▼────────┐
-         │  PostgreSQL 16  │
-         │  (single node)  │
-         └─────────────────┘
-              ▲
-       ┌──────┴──────┐
-       │   worker    │   (day_close_worker — asyncio loop, closes days at 02:00)
-       └─────────────┘
-```
+**Event log snapshotting:** Rebuild is O(n) in total event count. At ~10M events that gets slow. The fix is periodic snapshots: checkpoint the read model state at a known `seq`, replay only from there. Skipped because it's an operational concern, not a correctness concern, and the 24-hour window didn't allow for it.
 
-**Request flow for `POST /events/batch`:**
+**Kafka / CDC streaming:** Would let the day-close worker and read-model updater run as independent consumers. Adds broker infrastructure, consumer group management, and at-least-once delivery handling in another layer. Postgres advisory locks already solve the multi-replica coordination problem without a message broker.
 
-1. Parse & validate the JSON payload with Pydantic (`AnyEvent` discriminated union).
-2. Collect unique store IDs from the batch; sort them ascending.
-3. Acquire `pg_advisory_xact_lock(hashtext(store_id))` for each store in order.
-4. For each event: insert into `events` with `ON CONFLICT DO NOTHING`.
-5. If the event is new (not duplicate): dispatch to the per-type handler which calls `_route_financial_delta()`.
-6. `_route_financial_delta()` checks `is_closed`; either updates `store_daily_totals` directly or books a `day_adjustments` row on the next open date.
-7. Commit the transaction; return per-event status (`applied` / `duplicate` / `parked`).
+**Multi-region active-active:** Would require CRDTs or vector clocks for all state, not just loyalty. Gift card balances and day totals have ordering semantics that don't compose easily across independent Postgres nodes. Skipped — not in scope for a single-DC deployment.
 
----
+**Table partitioning on `events` by `business_date`:** Straightforward to add (Postgres declarative partitioning), would keep index sizes manageable at scale. Skipped for time, but the schema is written to support it without structural changes.
 
-## 3. Database Schema Rationale
-
-### `events` — The Source of Truth
-
-Append-only. Never `UPDATE` or `DELETE`. Every state change produces exactly one row.
-
-- `event_id TEXT UNIQUE` — caller-supplied idempotency key; duplicates silently ignored via `ON CONFLICT DO NOTHING`.
-- `seq BIGSERIAL PRIMARY KEY` — monotonic ordering for deterministic replay.
-- `payload JSONB` — flexible per-event-type data without schema migrations per new field.
-
-### `store_daily_totals` — Read Model
-
-Denormalised summary per `(store_id, business_date)`. Updated atomically inside the same transaction as the event append. All arithmetic happens inside Postgres (`UPDATE … SET col = col + $delta`) — no Python read-modify-write, no TOCTOU.
-
-- `net_total_minor` — net revenue = sales − returns − voids + adjustments.
-- `adjustment_total_minor` — sub-total of late-event amounts posted into this day.
-- `is_closed / closed_at` — set by the day-close pipeline; once `TRUE`, the row is immutable from the financial perspective.
-
-### `parked_events` — Orphan Holding Queue
-
-When a `return` or `void` arrives before its parent `sale`, the event is committed to `events` (for the audit trail) but also written here. On parent arrival the resolver drains all matching rows in the same transaction, then `DELETE`s them from `parked_events`. Rebuild truncates this table and re-parks as needed.
-
-### `day_adjustments` — Late-Event Ledger
-
-Each late-event that lands on a closed business day produces one row here (linked by `event_id`) and credits the _next open_ day's `net_total_minor` and `adjustment_total_minor`. The original closed day is **never touched**.
-
-### `gift_cards` + `gift_card_allowances`
-
-A gift card has an authoritative online `balance_minor` and an `overspend_limit_minor` buffer.  
-Offline allowances (`gift_card_allowances`) are pre-granted escrow buckets; they are marked `ACTIVE` while the terminal is offline and `SETTLED` or `EXPIRED` once reconciled.
-
-### `loyalty_accounts` + `loyalty_point_events` + `loyalty_flags`
-
-`loyalty_accounts.balance_points` is a denormalised cache; the authoritative value is `SUM(delta_points)` over `loyalty_point_events` for the account. This is the CRDT property: each event contributes an idempotent signed delta, so any arrival order converges to the same sum.
-
----
-
-## 4. Concurrency Model
-
-### Per-Store Advisory Locks
-
-```sql
-SELECT pg_advisory_xact_lock(hashtext($store_id))
-```
-
-- **Transaction-scoped**: automatically released when the transaction commits or rolls back — no manual unlock needed.
-- **Sorted acquisition**: all callers sort store IDs ascending before acquiring. Two concurrent batches spanning the same two stores always acquire locks in the same order, eliminating deadlocks.
-- **Scope**: every write to `store_daily_totals`, `day_adjustments`, `parked_events` for a given store happens under this lock. The day-close worker uses the same lock.
-
-### Gift Card Row Locks
-
-Gift card operations (online redeem, grant allowance, offline settle) use `SELECT … FOR UPDATE` on the `gift_cards` row. This serialises concurrent redemptions from multiple replicas without a global lock.
-
-### Two Concurrent $20 Redemptions on a $30 Card
-
-1. Replica A and Replica B both attempt `SELECT balance … FOR UPDATE` simultaneously.
-2. One wins the row lock; the other blocks.
-3. The winner checks `y <= B − max(0, A − L)` → `20 <= 30` → allowed; deducts; commits.
-4. The loser unblocks, re-reads `B = 10`; checks `20 <= 10` → rejected with `409 Conflict`.
-5. Final balance: **\$10**.
-
----
-
-## 5. Idempotency & At-Least-Once Delivery
-
-Every event carries a caller-supplied `event_id` (UUID or deterministic key). The events table has `event_id TEXT UNIQUE`.
-
-```sql
-INSERT INTO events … ON CONFLICT (event_id) DO NOTHING RETURNING seq
-```
-
-If `seq` is `NULL` after the insert, the event is a duplicate: all side-effects (read-model updates, parked-event resolution, gift-card deductions) are **skipped entirely**. The response status for that event is `"duplicate"`.
-
-**Day-close idempotency**: the event_id is deterministic — `f"day_close:{store_id}:{business_date}"`. Closing twice is a no-op; the second call returns `already_closed=True` with zero DB writes.
-
----
-
-## 6. Orphan Event Parking & Resolution
-
-A **return** or **void** may arrive before its parent **sale** (3% of events in the harness).
-
-**On arrival of an orphan:**
-
-1. `_insert_event()` → appends to `events` (audit trail preserved).
-2. `_fetch_sale()` → parent not found.
-3. `_park_event()` → writes to `parked_events` with `parent_sale_id`.
-4. Result: `"parked"`.
-
-**On arrival of the parent sale:**
-
-1. `_apply_sale()` applies the sale to the read model.
-2. `_resolve_parked()` queries `parked_events WHERE parent_sale_id = $sale_event_id FOR UPDATE`.
-3. For each parked row: `_route_financial_delta()` applies the return/void delta (respecting closed-day routing).
-4. `DELETE FROM parked_events WHERE event_id = ANY(resolved_ids)`.
-5. All in the same transaction — the advisory lock is already held.
-
-**Edge case — parked event resolves after day close:**  
-`_route_financial_delta()` checks `is_closed` using the parked event's own `business_date`. If that date is now closed, the delta lands as a `day_adjustment` on the next open date.
-
----
-
-## 7. Business Day Close & Late-Event Routing
-
-### Business Day Definition
-
-A business day `X` runs from the morning of calendar date `X` until **02:00** on calendar date `X+1`.
-
-```
-_cutoff_date(now):
-  if now.hour >= 2:  return (now - 1 day).date()   # Day X−1 should be closed
-  else:              return (now - 2 days).date()   # Day X−2 should be closed
-```
-
-### Closing a Day
-
-1. Acquire `pg_advisory_xact_lock(hashtext(store_id))`.
-2. `INSERT INTO events … event_id = 'day_close:{store_id}:{date}' … ON CONFLICT DO NOTHING RETURNING seq`.  
-   If no seq → already closed → return `already_closed=True`.
-3. `INSERT INTO store_daily_totals … ON CONFLICT DO UPDATE SET is_closed = TRUE`.
-
-### Late-Event Routing (`_route_financial_delta`)
-
-```
-_route_financial_delta(conn, event_id, store_id, business_date, net_delta, ...):
-  closed = SELECT is_closed FROM store_daily_totals WHERE ...
-  if not closed:
-      _upsert_daily_totals(...)       # direct apply
-  else:
-      next_date = _find_next_open_date(...)
-      _book_adjustment(event_id, original_date=business_date, booked_date=next_date, ...)
-```
-
-`_find_next_open_date` returns the earliest `business_date > after_date` where `is_closed = FALSE`. If no open row exists yet, it returns `after_date + 1 day` (the next day will be implicitly open when first written).
-
----
-
-## 8. Gift Card Protection — Offline Escrow
-
-### Variables
-
-| Symbol | Meaning |
-|---|---|
-| `B` | Current `balance_minor` |
-| `L` | `overspend_limit_minor` |
-| `A` | `SUM(amount_minor)` where `status = 'ACTIVE'` for this card |
-
-### Grant Allowance Invariant
-
-```
-ALLOW if A + x ≤ B + L   else  409 Conflict
-```
-
-The escrow pool (`A`) may be up to `B + L` total. The overspend limit provides a buffer for the case where a terminal spends its full allowance offline.
-
-### Online Redemption Invariant
-
-```
-Effective online balance = B − max(0, A − L)
-ALLOW if y ≤ effective_balance   else  409 Conflict
-```
-
-The online balance is reduced by the amount of active allowances that _exceed_ the overspend limit buffer. This ensures the total obligation (`B` reduced online + `A` offline) never exceeds `B + L`.
-
-### Offline Sync (Batch Ingest)
-
-When a `giftcard_redeem` event arrives with an `allowance_id`:
-
-1. `SELECT … FOR UPDATE` on `gift_cards`.
-2. Verify allowance is `ACTIVE`.
-3. `balance_minor -= amount_minor`. If balance goes negative: `is_flagged = TRUE`, `overspend_minor += abs(remaining)`.
-4. `UPDATE gift_card_allowances SET status = 'SETTLED'`.
-
----
-
-## 9. Convergent Loyalty (CRDT)
-
-### Property
-
-The loyalty balance is defined as the sum of unique signed deltas:
-
-```
-balance = SUM(delta_points) WHERE account_id = X
-```
-
-Each `loyalty_earn` contributes `+points`; each `loyalty_burn` contributes `−points`. Because addition is commutative and associative, **arrival order does not change the final balance**. Duplicate events are deduped by `loyalty_point_events.event_id UNIQUE`.
-
-### Negative-Balance Policy
-
-| Scenario | Action |
-|---|---|
-| Offline burn pushes balance `< 0` | Accept (preserve convergence); set `NEGATIVE_BALANCE` flag in `loyalty_flags` |
-| Online burn attempted while balance `< 0` | Reject with `409` (`BurnBlockedError`) |
-| Earn brings balance back `>= 0` | Automatically resolve the flag (`is_active = FALSE`) |
-
-This policy allows offline burns to converge correctly while blocking further online spend until the account recovers.
-
----
-
-## 10. Deterministic Read-Model Rebuild
-
-### `GET /admin/totals-hash`
-
-```python
-rows = SELECT * FROM store_daily_totals ORDER BY store_id ASC, business_date ASC
-digest = SHA-256(canonical_json(rows))
-```
-
-Canonical serialisation: each row as a sorted-key JSON object; rows concatenated with `\n`. Order-dependent and deterministic.
-
-### `POST /admin/rebuild`
-
-Inside a **single transaction**:
-
-1. `TRUNCATE store_daily_totals, day_adjustments, parked_events, loyalty_accounts, loyalty_flags CASCADE`
-2. `SELECT * FROM events ORDER BY seq ASC` — full replay in arrival order.
-3. For each event, call the same projection functions as the live ingest pipeline:
-   - `sale` → `_upsert_daily_totals` (no closed-day check; rebuild re-establishes `is_closed` from `day_close` events)
-   - `return` / `void` → park or apply (same resolver logic)
-   - `day_close` → `_mark_day_closed` (marks the row `is_closed = TRUE` without re-inserting the event)
-   - `giftcard_redeem` → settle offline allowance if `allowance_id` present
-   - `loyalty_earn` / `loyalty_burn` → apply delta
-
-**Result**: `{"before_hash": "...", "after_hash": "...", "match": true}`.
-
-The SHA-256 is deterministic because `seq ASC` replay is deterministic, and all projection functions are pure (no side effects from wall-clock time other than `closed_at`, which does not affect the hash).
-
----
-
-## 11. Testing Strategy
-
-### Pure Tests (`pytest -m "not integration"`)
-
-Run on the host without Docker or a database. 88 tests covering:
-
-| Test file | What it tests |
-|---|---|
-| `test_ingest.py` | Pydantic model validation, discriminated union parsing, `StrictInt` rejection of floats |
-| `test_day_close.py` | `_cutoff_date` boundary conditions, `CloseDayResult` dataclass |
-| `test_gift_card.py` | Grant/redeem invariant math, domain exception types |
-| `test_loyalty.py` | Convergence math, `BurnBlockedError`, hash determinism |
-| `test_property.py` | Oracle unit tests (9), Hypothesis property tests (5): net total = sum of sales, return reduces net, duplicate idempotency, loyalty order-independence, orphan always resolves |
-
-### Integration Tests (`pytest -m integration`)
-
-Require Docker (`docker compose up --build`). Cover:
-
-- Two simultaneous $20 redemptions on a $30 gift card → exactly one succeeds.
-- Concurrent orphan return → never stuck parked.
-- Late event after day close → closed day untouched + `day_adjustments` row created.
-- Rebuild → SHA-256 before == SHA-256 after.
-- Property-based ingest: random event sequences with duplicates and shuffled order ingested via HTTP; oracle cross-checks final totals.
-
-### Harness (`harness/`)
-
-Standalone Python scripts (no imports from `app/`). Hit `http://localhost:8080`.
-
-- `harness/generator.py` — generates 100K events across 300 stores / 2,400 terminals: 12% dups, 3% orphan returns, shuffled 48-hour window, 20 store outages. Writes ground-truth Oracle checksum.
-- `harness/run_load.py` — 5 phases: gift-card setup, concurrent ingest (8 workers × 50-event batches + 50-RPS poller), gift-card storm (40 cards × 2–5 terminal allowances), rebuild check, invariant sweep with PASS/FAIL table.
-
----
-
-## 12. Operational Notes
-
-### Starting the Stack
-
-```bash
-docker compose up --build
-```
-
-Brings up `postgres`, `api-1`, `api-2`, `nginx` (round-robin on :8080), and `worker` (day-close loop).
-
-### Schema Migrations
-
-The schema is applied by `app/db/schema.sql` on container start via `CREATE TABLE IF NOT EXISTS`. Re-running is idempotent. For production, replace with a proper migration tool (Alembic, Flyway).
-
-### Worker — Day Close Loop
-
-`app/worker/day_close.py` runs an `asyncio` loop. Every 60 seconds it:
-
-1. Computes `cutoff_date = _cutoff_date(now)`.
-2. Queries `store_daily_totals` for all stores where `business_date <= cutoff_date AND is_closed = FALSE`.
-3. Calls `close_day()` for each — idempotent if already closed.
-
-### Scaling
-
-- **More API replicas**: safe — advisory locks serialise per-store writes across replicas.
-- **More stores**: advisory lock contention is per-store, so 300 independent stores have no lock contention with each other.
-- **Higher write volume**: the single Postgres node becomes the bottleneck. Mitigation options (not implemented): read replicas for `GET` endpoints, partitioning `events` by `store_id`.
+Postgres with advisory locks was the right call here. It enforces ordering, deduplication, and atomic read-model updates in one place with well-understood failure semantics. Adding distributed infrastructure would have shifted complexity from code to ops without solving the actual problem.

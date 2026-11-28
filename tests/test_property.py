@@ -587,22 +587,23 @@ class TestPropertyBasedIngest:
 
         expected_net = oracle.net_total(store, str(TODAY))
 
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            r = await client.post("/events/batch", json={"events": events})
-            assert r.status_code == 200
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                r = await client.post("/events/batch", json={"events": events})
+                assert r.status_code == 200
 
-            tr = await client.get(
-                f"/stores/{store}/totals",
-                params={"business_date": str(TODAY)},
-            )
-            if tr.status_code == 404:
-                # No events applied (all may have been returns before sales)
-                assert expected_net == 0
-                return
-            assert tr.status_code == 200
-            api_net = tr.json()["totals"][0]["net_total_minor"]
+                tr = await client.get(
+                    f"/stores/{store}/totals",
+                    params={"business_date": str(TODAY)},
+                )
+                if tr.status_code == 404:
+                    # No events applied (all may have been returns before sales)
+                    assert expected_net == 0
+                    return
+                assert tr.status_code == 200
+                api_net = tr.json()["totals"][0]["net_total_minor"]
 
         assert api_net == expected_net, (
             f"API net={api_net} != oracle net={expected_net} "

@@ -125,6 +125,58 @@ class TestCutoffDate:
         assert _cutoff_date(now) == date(2024, 6, 30)
 
 
+class TestScheduledDayClose:
+    async def test_tick_before_0200_does_not_connect(self, monkeypatch):
+        pytest.importorskip("psycopg_pool")
+        from app.worker import day_close as worker
+
+        monkeypatch.setattr(
+            worker,
+            "get_pool",
+            lambda: pytest.fail("worker must not query before 02:00 UTC"),
+        )
+        await worker._run_tick(datetime(2024, 6, 15, 1, 59, tzinfo=timezone.utc))
+
+    async def test_tick_targets_only_yesterday_after_0200(self, monkeypatch):
+        pytest.importorskip("psycopg_pool")
+        from app.worker import day_close as worker
+        from types import SimpleNamespace
+
+        yesterday = date(2024, 6, 14)
+        closed = []
+
+        class Cursor:
+            async def fetchall(self):
+                return [("store-1", yesterday)]
+
+        class Connection:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return None
+
+            async def execute(self, query, params):
+                assert "business_date = %s" in query
+                assert params == (yesterday,)
+                return Cursor()
+
+        class Pool:
+            def connection(self):
+                return Connection()
+
+        async def close_day(store_id, business_date):
+            closed.append((store_id, business_date))
+            return SimpleNamespace(already_closed=False, event_seq=1)
+
+        monkeypatch.setattr(worker, "get_pool", Pool)
+        monkeypatch.setattr(worker, "close_day", close_day)
+
+        await worker._run_tick(datetime(2024, 6, 15, 2, 0, tzinfo=timezone.utc))
+
+        assert closed == [("store-1", yesterday)]
+
+
 class TestCloseDayResult:
     """CloseDayResult is a plain dataclass — verify defaults."""
 
@@ -376,6 +428,9 @@ class TestCloseDayIntegration:
         # sale 1000 direct + return -300 as adjustment = 700
         assert day_b["net_total_minor"] == 700
         assert day_b["sale_count"]      == 1
+
+        rebuild = await client.post("/admin/rebuild")
+        assert rebuild.json()["hashes_match"] is True
 
     async def test_adjustment_skips_closed_days(self, client):
         """

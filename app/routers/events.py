@@ -85,8 +85,8 @@ async def get_store_totals(
                        sale_count, return_count, void_count,
                        adjustment_total_minor, is_closed, closed_at, updated_at
                 FROM   store_daily_totals
-                WHERE  store_id      = $1
-                  AND  business_date = $2
+                WHERE  store_id      = %s
+                  AND  business_date = %s
                 ORDER  BY business_date DESC
                 """,
                 (store_id, business_date),
@@ -98,7 +98,7 @@ async def get_store_totals(
                        sale_count, return_count, void_count,
                        adjustment_total_minor, is_closed, closed_at, updated_at
                 FROM   store_daily_totals
-                WHERE  store_id = $1
+                WHERE  store_id = %s
                 ORDER  BY business_date DESC
                 """,
                 (store_id,),
