@@ -20,6 +20,7 @@ from app.db.connection import init_pool, close_pool, get_pool
 from app.routers import events      as events_router
 from app.routers import admin       as admin_router
 from app.routers import gift_cards  as gift_cards_router
+from app.routers import loyalty     as loyalty_router
 
 
 # ---------------------------------------------------------------------------
@@ -37,7 +38,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="POS Ledger API",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -45,6 +46,7 @@ app = FastAPI(
 app.include_router(events_router.router)
 app.include_router(admin_router.router)
 app.include_router(gift_cards_router.router)
+app.include_router(loyalty_router.router)
 
 
 # ---------------------------------------------------------------------------

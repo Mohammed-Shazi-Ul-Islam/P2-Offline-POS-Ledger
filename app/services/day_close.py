@@ -201,3 +201,38 @@ async def _do_close(
         event_seq=seq,
         closed_at=now,
     )
+
+
+# =============================================================================
+# Rebuild helper — mark a day closed WITHOUT re-inserting the event
+# =============================================================================
+
+async def _mark_day_closed(
+    conn,
+    store_id:      str,
+    business_date,
+) -> None:
+    """
+    Used by the rebuild pipeline to mark a business day as closed during
+    event-log replay.
+
+    Unlike ``_do_close``, this function does NOT try to insert a day_close
+    event into the events table (the event already exists there — we're
+    replaying it).  It only updates store_daily_totals.
+
+    Safe to call inside an open transaction.
+    """
+    from datetime import datetime, timezone
+    now = datetime.now(tz=timezone.utc)
+    await conn.execute(
+        """
+        INSERT INTO store_daily_totals
+            (store_id, business_date, is_closed, closed_at)
+        VALUES ($1, $2, TRUE, $3)
+        ON CONFLICT (store_id, business_date) DO UPDATE
+            SET is_closed  = TRUE,
+                closed_at  = EXCLUDED.closed_at,
+                updated_at = NOW()
+        """,
+        (store_id, business_date, now),
+    )

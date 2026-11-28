@@ -91,9 +91,14 @@ class LoyaltyBurnPayload(BaseModel):
     """
     Points redeemed (burned) — the caller supplies the positive redemption
     quantity; the service layer stores it as a negative delta.
+
+    ``is_offline`` distinguishes the two burn paths:
+      False (default) → online burn: rejected if NEGATIVE_BALANCE flag is active.
+      True            → offline burn: always accepted (preserves convergence).
     """
     account_id: str = Field(..., min_length=1)
     points: StrictInt
+    is_offline: bool = False
 
     @field_validator("points")
     @classmethod

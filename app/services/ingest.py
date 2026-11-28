@@ -520,10 +520,49 @@ async def _handle_loyalty(
     conn: AsyncConnection, event: LoyaltyEarnEvent | LoyaltyBurnEvent
 ) -> str:
     """
-    Placeholder — event is logged in the events table.
-    Convergent-balance update and NEGATIVE_BALANCE flag land in Task 5.
+    Apply a loyalty earn or burn to the convergent read model.
+
+    earn:  delta = +points → always applied.
+    burn:  delta = -points
+      - Online (is_offline=False): blocked if NEGATIVE_BALANCE flag is active.
+        Returns "blocked_negative_balance" so the caller can respond with 409.
+      - Offline (is_offline=True): always applied; sets flag if balance < 0.
+
+    Both paths are idempotent via loyalty_point_events.event_id UNIQUE.
     """
-    # TODO (Task 5): upsert loyalty_point_events, update balance, check flags.
+    from app.services.loyalty import (
+        apply_loyalty_earn,
+        apply_loyalty_burn,
+        BurnBlockedError,
+    )
+
+    if event.event_type == "loyalty_earn":
+        await apply_loyalty_earn(
+            conn,
+            event_id=event.event_id,
+            account_id=event.payload.account_id,
+            store_id=event.store_id,
+            points=event.payload.points,
+        )
+        return "applied"
+
+    # loyalty_burn
+    try:
+        await apply_loyalty_burn(
+            conn,
+            event_id=event.event_id,
+            account_id=event.payload.account_id,
+            store_id=event.store_id,
+            points=event.payload.points,
+            is_offline=event.payload.is_offline,
+        )
+    except BurnBlockedError as exc:
+        logger.warning(
+            "_handle_loyalty: online burn blocked for account %s — %s",
+            event.payload.account_id, exc,
+        )
+        return "blocked_negative_balance"
+
     return "applied"
 
 
